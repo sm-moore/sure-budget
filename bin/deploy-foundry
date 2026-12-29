@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Build the Sure image on this Mac and run it on foundry (the home-lab Raspberry Pi).
+#
+# Builds linux/arm64 from the current checkout, copies compose.yaml from the
+# moore-home-lab repo (foundry/apps/sure) to foundry, streams the image over SSH
+# (no registry), backs up the running instance, then restarts web and worker on the
+# new image. Secrets stay in .env on foundry and are never copied.
+#
+# Usage: bin/deploy-foundry [--no-backup] [--build-only]
+#   FOUNDRY_HOST  ssh target (default admin@192.168.5.6)
+#   FOUNDRY_DIR   compose directory on foundry (default /opt/apps/sure)
+#   HOME_LAB_DIR  moore-home-lab checkout (default ~/code/moore-home-lab)
+set -euo pipefail
+
+FOUNDRY_HOST="${FOUNDRY_HOST:-admin@192.168.5.6}"
+FOUNDRY_DIR="${FOUNDRY_DIR:-/opt/apps/sure}"
+HOME_LAB_DIR="${HOME_LAB_DIR:-$HOME/code/moore-home-lab}"
+COMPOSE_FILE="$HOME_LAB_DIR/foundry/apps/sure/compose.yaml"
+IMAGE="sure-budget"
+
+backup=1
+ship=1
+for arg in "$@"; do
+  case "$arg" in
+    --no-backup) backup=0 ;;
+    --build-only) ship=0 ;;
+    -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "Unknown option: $arg" >&2; exit 1 ;;
+  esac
+done
+
+if [ "$ship" = 1 ] && [ ! -f "$COMPOSE_FILE" ]; then
+  echo "Compose file not found: $COMPOSE_FILE (set HOME_LAB_DIR)" >&2
+  exit 1
+fi
+
+cd "$(dirname "$0")/.."
+
+sha="$(git rev-parse HEAD)"
+tag="$(git rev-parse --short HEAD)"
+if [ -n "$(git status --porcelain)" ]; then
+  tag="${tag}-dirty"
+  echo "WARNING: working tree has uncommitted changes; tagging as ${tag}" >&2
+fi
+
+echo "==> Building ${IMAGE}:${tag} (linux/arm64)"
+docker buildx build \
+  --platform linux/arm64 \
+  --build-arg BUILD_COMMIT_SHA="$sha" \
+  --tag "${IMAGE}:${tag}" \
+  --tag "${IMAGE}:latest" \
+  --load \
+  .
+
+[ "$ship" = 1 ] || { echo "==> Built ${IMAGE}:${tag}; not shipping (--build-only)"; exit 0; }
+
+echo "==> Copying compose.yaml to ${FOUNDRY_HOST}:${FOUNDRY_DIR}"
+ssh "$FOUNDRY_HOST" "mkdir -p '$FOUNDRY_DIR'/data/{postgres,redis,storage,backups}"
+scp -q "$COMPOSE_FILE" "$FOUNDRY_HOST:$FOUNDRY_DIR/compose.yaml"
+if ! ssh "$FOUNDRY_HOST" "test -f '$FOUNDRY_DIR/.env'"; then
+  echo "Missing ${FOUNDRY_DIR}/.env on foundry. Create it from .env.example; see" >&2
+  echo "foundry/apps/sure/README.md in moore-home-lab (First-time setup)." >&2
+  exit 1
+fi
+
+if [ "$backup" = 1 ]; then
+  echo "==> Backing up the running instance on foundry"
+  # Skipped on the first deploy, when nothing is running yet.
+  ssh "$FOUNDRY_HOST" "cd '$FOUNDRY_DIR' && \
+    if [ -n \"\$(docker compose ps -q --status running web)\" ]; then \
+      docker compose run --rm backup create; \
+    else echo 'web is not running; skipping backup'; fi"
+fi
+
+echo "==> Copying image to ${FOUNDRY_HOST}"
+docker save "${IMAGE}:${tag}" "${IMAGE}:latest" | gzip | ssh "$FOUNDRY_HOST" 'gunzip | docker load'
+
+echo "==> Restarting Sure on foundry"
+# Migrations run automatically when web starts (bin/docker-entrypoint).
+ssh "$FOUNDRY_HOST" "cd '$FOUNDRY_DIR' && docker compose up -d && docker compose ps"
+
+echo "==> Deployed ${IMAGE}:${tag}"
+echo "    Old images pile up on foundry's SD card; prune with: docker image prune"
