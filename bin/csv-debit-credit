@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Merge a bank CSV's separate Debit and Credit columns into one signed Amount column.
+
+Sure's transaction import reads amounts from a single column, so a bank export with
+money out and money in as separate columns can't be mapped directly. This writes a
+copy of the CSV where the two columns are replaced by one Amount column, placed
+where the debit column was:
+
+    credit 100.00 -> Amount  100.00   (money in)
+    debit   42.17 -> Amount  -42.17   (money out)
+
+Import the result with a signed amount where inflows are positive.
+
+Examples:
+    bin/csv-debit-credit ~/Downloads/checking.csv
+    bin/csv-debit-credit export.csv -o export-sure.csv --debit "Withdrawals" --credit "Deposits"
+"""
+
+import argparse
+import csv
+import sys
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+
+def parse_amount(raw, column, line):
+    """Return the absolute value of a cell like "$1,234.56", "(12.00)" or "-5"."""
+    text = (raw or "").strip().replace("$", "").replace(",", "")
+    if text.startswith("(") and text.endswith(")"):
+        text = text[1:-1]
+    if not text:
+        return Decimal(0)
+    try:
+        return abs(Decimal(text))
+    except InvalidOperation:
+        sys.exit(f"line {line}: can't read {raw!r} in the {column!r} column as a number")
+
+
+def find_column(fieldnames, wanted):
+    """Match a header case-insensitively, ignoring surrounding spaces."""
+    for name in fieldnames:
+        if name.strip().lower() == wanted.strip().lower():
+            return name
+    sys.exit(f"no {wanted!r} column. Columns are: {', '.join(fieldnames)}. "
+             "Use --debit/--credit to name them.")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("input", type=Path, help="bank CSV to convert")
+    parser.add_argument("-o", "--output", type=Path,
+                        help="where to write the result (default: <input>-sure.csv)")
+    parser.add_argument("--debit", default="Debit", help='money-out column (default: "Debit")')
+    parser.add_argument("--credit", default="Credit", help='money-in column (default: "Credit")')
+    parser.add_argument("--amount", default="Amount", help='name of the new column (default: "Amount")')
+    args = parser.parse_args()
+
+    output = args.output or args.input.with_name(f"{args.input.stem}-sure.csv")
+    if output.resolve() == args.input.resolve():
+        sys.exit("output would overwrite the input; pass a different -o")
+
+    # utf-8-sig strips the byte-order mark some banks put at the start of the file
+    with args.input.open(newline="", encoding="utf-8-sig") as src:
+        reader = csv.DictReader(src)
+        if not reader.fieldnames:
+            sys.exit(f"{args.input} is empty")
+        debit = find_column(reader.fieldnames, args.debit)
+        credit = find_column(reader.fieldnames, args.credit)
+
+        fieldnames = []
+        for name in reader.fieldnames:
+            if name == debit:
+                fieldnames.append(args.amount)
+            elif name != credit:
+                fieldnames.append(name)
+
+        rows, both, neither = [], 0, 0
+        for row in reader:
+            line = reader.line_num
+            out = parse_amount(row.pop(debit), debit, line)
+            into = parse_amount(row.pop(credit), credit, line)
+            both += bool(out and into)
+            neither += not (out or into)
+            row[args.amount] = f"{into - out:.2f}"
+            rows.append(row)
+
+    with output.open("w", newline="", encoding="utf-8") as dst:
+        writer = csv.DictWriter(dst, fieldnames=fieldnames, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+
+    print(f"Wrote {len(rows)} rows to {output}")
+    if both:
+        print(f"  note: {both} rows had both a debit and a credit; Amount is credit minus debit")
+    if neither:
+        print(f"  note: {neither} rows had neither; Amount is 0.00")
+    print("  Import with a signed amount column, inflows positive.")
+
+
+if __name__ == "__main__":
+    main()
