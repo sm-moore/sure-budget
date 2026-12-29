@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
 # Build the Sure image on this Mac and run it on foundry (the home-lab Raspberry Pi).
 #
-# Builds linux/arm64 from the current checkout, streams the image to foundry over SSH
+# Builds linux/arm64 from the current checkout, copies compose.yaml from the
+# moore-home-lab repo (foundry/apps/sure) to foundry, streams the image over SSH
 # (no registry), backs up the running instance, then restarts web and worker on the
-# new image. Compose config lives in /opt/apps/sure on foundry; its source is
-# foundry/apps/sure in the moore-home-lab repo.
+# new image. Secrets stay in .env on foundry and are never copied.
 #
 # Usage: bin/deploy-foundry [--no-backup] [--build-only]
 #   FOUNDRY_HOST  ssh target (default admin@192.168.5.6)
 #   FOUNDRY_DIR   compose directory on foundry (default /opt/apps/sure)
+#   HOME_LAB_DIR  moore-home-lab checkout (default ~/code/moore-home-lab)
 set -euo pipefail
 
 FOUNDRY_HOST="${FOUNDRY_HOST:-admin@192.168.5.6}"
 FOUNDRY_DIR="${FOUNDRY_DIR:-/opt/apps/sure}"
+HOME_LAB_DIR="${HOME_LAB_DIR:-$HOME/code/moore-home-lab}"
+COMPOSE_FILE="$HOME_LAB_DIR/foundry/apps/sure/compose.yaml"
 IMAGE="sure-budget"
 
 backup=1
@@ -25,6 +28,11 @@ for arg in "$@"; do
     *) echo "Unknown option: $arg" >&2; exit 1 ;;
   esac
 done
+
+if [ "$ship" = 1 ] && [ ! -f "$COMPOSE_FILE" ]; then
+  echo "Compose file not found: $COMPOSE_FILE (set HOME_LAB_DIR)" >&2
+  exit 1
+fi
 
 cd "$(dirname "$0")/.."
 
@@ -45,6 +53,15 @@ docker buildx build \
   .
 
 [ "$ship" = 1 ] || { echo "==> Built ${IMAGE}:${tag}; not shipping (--build-only)"; exit 0; }
+
+echo "==> Copying compose.yaml to ${FOUNDRY_HOST}:${FOUNDRY_DIR}"
+ssh "$FOUNDRY_HOST" "mkdir -p '$FOUNDRY_DIR'/data/{postgres,redis,storage,backups}"
+scp -q "$COMPOSE_FILE" "$FOUNDRY_HOST:$FOUNDRY_DIR/compose.yaml"
+if ! ssh "$FOUNDRY_HOST" "test -f '$FOUNDRY_DIR/.env'"; then
+  echo "Missing ${FOUNDRY_DIR}/.env on foundry. Create it from .env.example; see" >&2
+  echo "foundry/apps/sure/README.md in moore-home-lab (First-time setup)." >&2
+  exit 1
+fi
 
 if [ "$backup" = 1 ]; then
   echo "==> Backing up the running instance on foundry"
